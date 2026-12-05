@@ -936,27 +936,34 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
 
 // Everything typed goes through keyboardQueue, so the host receives it in order
 - (void)sendText:(NSString *)text afterDeleting:(NSUInteger)deleteCount {
+    // Letters sent as key presses go through the host's input method. While we type
+    // Vietnamese here, a Telex input method there would hold them in a composition, and
+    // our accented characters would land on the wrong side of the cursor. So we send
+    // everything as text then, unless keys held on the bar make this a shortcut.
+    BOOL typingVietnamese = NO;
+#if !TARGET_OS_TV
+    typingVietnamese = keysDown.count == 0 && [keyInputField.textInputMode.primaryLanguage hasPrefix:@"vi"];
+#endif
+
     dispatch_async(keyboardQueue, ^{
         for (NSUInteger i = 0; i < deleteCount; i++) {
             LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
             usleep(10 * 1000);
             LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
         }
-        
+
         // Check if any characters exist which can't be represented in a basic key event
-        for (NSUInteger i = 0; i < [text length]; i++) {
-            struct KeyEvent event = [KeyboardSupport translateKeyEvent:[text characterAtIndex:i] withModifierFlags:0];
-            if (event.keycode == 0) {
-                // We found an unknown key, so send the entire string as UTF-8. Text travels
-                // on a different channel than keys, so pause to keep them from overtaking.
-                if (deleteCount > 0) {
-                    usleep(30 * 1000);
-                }
-                const char* utf8String = [text UTF8String];
-                LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
-                usleep(30 * 1000);
-                return;
-            }
+        BOOL sendAsText = typingVietnamese;
+        for (NSUInteger i = 0; i < [text length] && !sendAsText; i++) {
+            sendAsText = [KeyboardSupport translateKeyEvent:[text characterAtIndex:i] withModifierFlags:0].keycode == 0;
+        }
+        
+        if (sendAsText && text.length > 0) {
+            // Send the entire string as UTF-8. moonlight-common-c holds it back
+            // until the host has received the key events sent before it.
+            const char* utf8String = [text UTF8String];
+            LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
+            return;
         }
         
         // We didn't find any unknown characters, so send them all as basic key events
