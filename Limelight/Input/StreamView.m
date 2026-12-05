@@ -17,13 +17,19 @@
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
+#if !TARGET_OS_TV
+static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
+#endif
+
 @implementation StreamView {
     OnScreenControls* onScreenControls;
-    
+
     KeyboardInputField* keyInputField;
     BOOL isInputingText;
     NSMutableSet* keysDown;
-    
+    NSMutableString* typedText;
+    UILabel* typedTextLabel;
+
     float streamAspectRatio;
     
     // iOS 13.4 mouse support
@@ -55,6 +61,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
     
     keysDown = [[NSMutableSet alloc] init];
+    typedText = [[NSMutableString alloc] init];
     keyInputField = [[KeyboardInputField alloc] initWithFrame:CGRectZero];
     [keyInputField setKeyboardType:UIKeyboardTypeDefault];
     [keyInputField setAutocorrectionType:UITextAutocorrectionTypeNo];
@@ -376,7 +383,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
                 
                 [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
-                keyInputField.inputAccessoryView = customToolbarView;
+                keyInputField.inputAccessoryView = [self createKeyboardAccessoryViewWithToolbar:customToolbarView];
+                [self clearTypedTextPreview];
 #endif
                 [keyInputField becomeFirstResponder];
                 [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
@@ -388,6 +396,76 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             }
         }
     }
+}
+
+#if !TARGET_OS_TV
+// A text box showing what's being typed, stacked on top of the keyboard toolbar
+- (UIView *)createKeyboardAccessoryViewWithToolbar:(UIToolbar *)toolbar {
+    CGFloat width = self.bounds.size.width;
+    CGFloat toolbarHeight = toolbar.frame.size.height;
+    // Stay clear of the notch in landscape
+    CGFloat sideMargin = MAX(8, MAX(self.window.safeAreaInsets.left, self.window.safeAreaInsets.right));
+
+    UIView *accessoryView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, KEYBOARD_PREVIEW_HEIGHT + toolbarHeight)];
+    accessoryView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    accessoryView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.6];
+
+    UIView *textBox = [[UIView alloc] initWithFrame:CGRectMake(sideMargin, 4, width - 2 * sideMargin, KEYBOARD_PREVIEW_HEIGHT - 8)];
+    textBox.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    textBox.backgroundColor = [UIColor whiteColor];
+    textBox.layer.cornerRadius = 8;
+
+    typedTextLabel = [[UILabel alloc] initWithFrame:CGRectInset(textBox.bounds, 10, 0)];
+    typedTextLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    typedTextLabel.font = [UIFont systemFontOfSize:16];
+    // Keep the end of long text visible, like a real text box
+    typedTextLabel.lineBreakMode = NSLineBreakByTruncatingHead;
+    [textBox addSubview:typedTextLabel];
+    [accessoryView addSubview:textBox];
+
+    toolbar.frame = CGRectMake(0, KEYBOARD_PREVIEW_HEIGHT, width, toolbarHeight);
+    toolbar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [accessoryView addSubview:toolbar];
+
+    return accessoryView;
+}
+#endif
+
+- (void)refreshTypedTextPreview {
+    BOOL isEmpty = typedText.length == 0;
+    typedTextLabel.text = isEmpty ? @"Type something..." : [typedText stringByAppendingString:@"|"];
+    typedTextLabel.textColor = isEmpty ? [UIColor grayColor] : [UIColor blackColor];
+}
+
+- (void)clearTypedTextPreview {
+    [typedText setString:@""];
+    [self refreshTypedTextPreview];
+}
+
+// Mirrors what we send to the host. We can't read the text box on the host,
+// so this only knows about what was typed on this keyboard.
+- (void)updateTypedTextPreview:(NSString *)inputText {
+    // Keys pressed while Ctrl, Alt, or Windows is held are shortcuts, not text
+    if ([keysDown containsObject:@(0xA2)] || [keysDown containsObject:@(0xA4)] || [keysDown containsObject:@(0x5B)]) {
+        return;
+    }
+
+    if (inputText.length == 0) {
+        // Backspace
+        if (typedText.length > 0) {
+            [typedText deleteCharactersInRange:[typedText rangeOfComposedCharacterSequenceAtIndex:typedText.length - 1]];
+        }
+    }
+    else {
+        // Skip the first character which is our sentinel
+        NSString *newText = [inputText substringFromIndex:1];
+        if ([keysDown containsObject:@(0xA0)]) {
+            newText = [newText uppercaseString];
+        }
+        [typedText appendString:newText];
+    }
+
+    [self refreshTypedTextPreview];
 }
 
 - (UIBarButtonItem *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
@@ -443,6 +521,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
             usleep(50 * 1000);
             LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+        }
+
+        // Tab and Escape leave the current text box on the host
+        if (keyCode == 0x09 || keyCode == 0x1B) {
+            [self clearTypedTextPreview];
         }
     }
 }
@@ -776,6 +859,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
     usleep(50 * 1000);
     LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    [self clearTypedTextPreview];
     return NO;
 }
 
@@ -784,10 +868,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
     }
     [keysDown removeAllObjects];
+    [self clearTypedTextPreview];
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
     NSString* inputText = textField.text;
+    [self updateTypedTextPreview:inputText];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         // If the text became empty, we know the user pressed the backspace key.
         if ([inputText isEqual:@""]) {

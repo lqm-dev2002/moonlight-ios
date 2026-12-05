@@ -191,6 +191,10 @@
         _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
 #if !TARGET_OS_TV
         [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
+
+        // There's nothing to pan until the user zooms in, so leave two finger swipes
+        // to the touch handler, which sends them to the host as scrolling
+        [_scrollView setScrollEnabled:NO];
 #endif
         [_scrollView setShowsHorizontalScrollIndicator:NO];
         [_scrollView setShowsVerticalScrollIndicator:NO];
@@ -214,6 +218,13 @@
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return _streamView;
 }
+
+#if !TARGET_OS_TV
+- (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
+    // Two fingers pan the picture while zoomed in, and scroll the host otherwise
+    [scrollView setScrollEnabled:scale > 1.01f];
+}
+#endif
 
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     // Only cleanup when we're being destroyed
