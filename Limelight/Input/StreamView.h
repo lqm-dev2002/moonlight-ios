@@ -32,7 +32,7 @@
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
-- (void) resetKeyboardInput;
+- (void) hostClickedAt:(CGPoint)location;
 #endif
 
 @end

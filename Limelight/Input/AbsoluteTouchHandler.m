@@ -129,8 +129,7 @@
     // The cursor is still at the touch down point, so drags start from there
     LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
 
-    // A click can move the text cursor on the host, away from what was typed so far
-    [view resetKeyboardInput];
+    [view hostClickedAt:lastTouchDownLocation];
 
     // Catch up with any movement that happened while the press was held back
     if ([self hasMovedFromTouchDown:latestTouchLocation byMoreThan:LONG_PRESS_ACTIVATION_DELTA]) {

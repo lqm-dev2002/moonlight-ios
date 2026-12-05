@@ -26,6 +26,8 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 32;
 static const CGFloat KEYBOARD_KEY_WIDTH = 44;
 static const CGFloat KEYBOARD_KEY_HEIGHT = 34;
 static const CGFloat KEYBOARD_BAR_SPACING = 5;
+// How far above the keyboard we put the spot that was clicked, to keep its whole text box in sight
+static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
 #endif
 
 @implementation StreamView {
@@ -38,6 +40,20 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
     NSString* typedText;
     UILabel* typedTextLabel;
     dispatch_queue_t keyboardQueue;
+    BOOL isTouchscreenMode;
+
+#if !TARGET_OS_TV
+    // Where the last click on the host landed, in our coordinates
+    CGPoint lastClickLocation;
+    BOOL hasClickLocation;
+
+    // The picture moves up so the keyboard doesn't hide what's being typed into.
+    // These heights are in the coordinates of the view's container, before moving.
+    CGFloat keyboardTop;
+    CGFloat keyboardFocusY;
+    CGFloat pictureShift;
+    CGFloat dragStartShift;
+#endif
 
     float streamAspectRatio;
     
@@ -90,7 +106,13 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
     // tvOS requires RelativeTouchHandler to manage Apple Remote input
     self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
 #else
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillChangeFrame:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
+
     // iOS uses RelativeTouchHandler or AbsoluteTouchHandler depending on user preference
+    isTouchscreenMode = settings.absoluteTouchMode;
     if (settings.absoluteTouchMode) {
         self->touchHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
     }
@@ -276,6 +298,7 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
     switch (event.phase) {
         case UITouchPhaseBegan:
             type = LI_TOUCH_EVENT_DOWN;
+            [self hostClickedAt:[event locationInView:self]];
             break;
         case UITouchPhaseMoved:
             type = LI_TOUCH_EVENT_MOVE;
@@ -387,8 +410,17 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
 #if !TARGET_OS_TV
                 // A preview of the typed text and a row of extra keys above the keyboard
                 keyInputField.inputAccessoryView = [self createKeyboardAccessoryView];
+                // Bring the last clicked spot into view once the keyboard is up
+                keyboardFocusY = hasClickLocation ? [self restingYForPoint:lastClickLocation] : CGFLOAT_MAX;
 #endif
-                [self resetKeyboardInput];
+                // What was typed since the last click is still there on the host, so keep
+                // showing it. In touchpad mode we don't hear about clicks, so start over.
+                if (isTouchscreenMode) {
+                    [self showTypedText];
+                }
+                else {
+                    [self resetKeyboardInput];
+                }
                 [keyInputField becomeFirstResponder];
                 [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
                 
@@ -425,6 +457,7 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
     // Keep the end of long text visible, like a real text box
     typedTextLabel.lineBreakMode = NSLineBreakByTruncatingHead;
     [textBox addSubview:typedTextLabel];
+    [textBox addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPreviewDrag:)]];
     [accessoryView addSubview:textBox];
     
     UIStackView *keyRow = [[UIStackView alloc] initWithArrangedSubviews:@[
@@ -470,24 +503,94 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
     objc_setAssociatedObject(button, "isOn", @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return button;
 }
+
+- (void)hostClickedAt:(CGPoint)location {
+    lastClickLocation = location;
+    hasClickLocation = YES;
+
+    // A click can move the text cursor on the host, away from what was typed so far
+    [self resetKeyboardInput];
+}
+
+// In touchscreen mode we sit inside a scroll view that handles zooming, so that is what moves
+- (UIView *)movingView {
+    return [self.superview isKindOfClass:[UIScrollView class]] ? self.superview : self;
+}
+
+// The height of one of our points in the container, as if the picture hadn't been moved
+- (CGFloat)restingYForPoint:(CGPoint)point {
+    UIView *movingView = [self movingView];
+    CGPoint pointInMovingView = [self convertPoint:point toView:movingView];
+    return movingView.center.y - movingView.bounds.size.height / 2 + pointInMovingView.y - movingView.bounds.origin.y;
+}
+
+// The picture moves up no further than where its bottom edge meets the keyboard
+- (CGFloat)maximumPictureShift {
+    CGPoint videoBottom = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds) + [self getVideoAreaSize].height / 2);
+    CGFloat visibleBottom = MIN([self restingYForPoint:videoBottom], CGRectGetMaxY([self movingView].superview.bounds));
+    return MAX(0, visibleBottom - keyboardTop);
+}
+
+- (void)positionPictureAboveKeyboard {
+    pictureShift = MIN(MAX(0, keyboardFocusY + KEYBOARD_FOCUS_MARGIN - keyboardTop), [self maximumPictureShift]);
+    [self movingView].transform = CGAffineTransformMakeTranslation(0, -pictureShift);
+}
+
+- (void)keyboardWillChangeFrame:(NSNotification *)notification {
+    UIView *container = [self movingView].superview;
+    if (container.window == nil) {
+        return;
+    }
+
+    // The notification gives the frame in screen coordinates
+    CGRect keyboardFrame = [container convertRect:[notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue]
+                              fromCoordinateSpace:container.window.screen.coordinateSpace];
+
+    // A keyboard that stops short of the bottom is floating, and can be dragged out of the way
+    BOOL isDocked = CGRectGetMaxY(keyboardFrame) >= CGRectGetMaxY(container.bounds) - 1;
+    keyboardTop = isDocked ? CGRectGetMinY(keyboardFrame) : CGRectGetMaxY(container.bounds);
+
+    UIViewAnimationOptions curve = [notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] unsignedIntegerValue] << 16;
+    [UIView animateWithDuration:[notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue]
+                          delay:0
+                        options:curve | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ [self positionPictureAboveKeyboard]; }
+                     completion:nil];
+}
+
+// Dragging the preview text box moves the picture, for when it didn't stop at the right spot
+- (void)onPreviewDrag:(UIPanGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        dragStartShift = pictureShift;
+    }
+
+    CGFloat shift = MIN(MAX(0, dragStartShift - [gesture translationInView:gesture.view].y), [self maximumPictureShift]);
+    keyboardFocusY = shift + keyboardTop - KEYBOARD_FOCUS_MARGIN;
+    [self positionPictureAboveKeyboard];
+}
 #endif
 
 - (void)refreshTypedTextPreview {
     BOOL isEmpty = typedText.length == 0;
-    typedTextLabel.text = isEmpty ? @"Type something..." : [typedText stringByAppendingString:@"|"];
+    typedTextLabel.text = isEmpty ? @"Type something... (drag to move screen)" : [typedText stringByAppendingString:@"|"];
     typedTextLabel.textColor = isEmpty ? [UIColor colorWithWhite:0.65 alpha:1] : [UIColor whiteColor];
+}
+
+// Puts the hidden text field and the preview in step with typedText
+- (void)showTypedText {
+    keyInputField.text = [KEYBOARD_SENTINEL stringByAppendingString:typedText];
+
+    // Move the insertion point back to the end of the text box
+    UITextRange *textRange = [keyInputField textRangeFromPosition:keyInputField.endOfDocument toPosition:keyInputField.endOfDocument];
+    [keyInputField setSelectedTextRange:textRange];
+
+    [self refreshTypedTextPreview];
 }
 
 // Empties the hidden text field, forgetting the text we mirror to the host
 - (void)resetKeyboardInput {
     typedText = @"";
-    keyInputField.text = KEYBOARD_SENTINEL;
-    
-    // Move the insertion point back to the end of the text box
-    UITextRange *textRange = [keyInputField textRangeFromPosition:keyInputField.endOfDocument toPosition:keyInputField.endOfDocument];
-    [keyInputField setSelectedTextRange:textRange];
-    
-    [self refreshTypedTextPreview];
+    [self showTypedText];
 }
 
 - (void)toolbarButtonClicked:(UIButton *)sender {
@@ -585,6 +688,10 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
                 }
             }
             
+            if (buttonAction == BUTTON_ACTION_PRESS && changedButtons != 0) {
+                [self hostClickedAt:[touch locationInView:self]];
+            }
+
             lastMouseButtonMask = normalizedButtonMask;
             return YES;
         }
@@ -649,6 +756,10 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
     
     if (!handled) {
         [super pressesBegan:presses withEvent:event];
+    }
+    else if (!keyInputField.isFirstResponder) {
+        // A hardware keyboard changed the text on the host without us
+        [self resetKeyboardInput];
     }
 }
 
@@ -869,7 +980,6 @@ static const CGFloat KEYBOARD_BAR_SPACING = 5;
         [self queueKey:[keyCode shortValue] action:KEY_ACTION_UP];
     }
     [keysDown removeAllObjects];
-    [self resetKeyboardInput];
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
