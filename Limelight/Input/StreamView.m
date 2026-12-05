@@ -17,8 +17,15 @@
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
+// The hidden text field starts with this, so we notice a backspace when nothing else
+// is left in it. It ends in a space so that it never becomes part of the first word.
+static NSString* const KEYBOARD_SENTINEL = @". ";
+
 #if !TARGET_OS_TV
-static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
+static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 32;
+static const CGFloat KEYBOARD_KEY_WIDTH = 44;
+static const CGFloat KEYBOARD_KEY_HEIGHT = 34;
+static const CGFloat KEYBOARD_BAR_SPACING = 5;
 #endif
 
 @implementation StreamView {
@@ -27,8 +34,10 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
     KeyboardInputField* keyInputField;
     BOOL isInputingText;
     NSMutableSet* keysDown;
-    NSMutableString* typedText;
+    // What's in the hidden text field after the sentinel, as last sent to the host
+    NSString* typedText;
     UILabel* typedTextLabel;
+    dispatch_queue_t keyboardQueue;
 
     float streamAspectRatio;
     
@@ -61,12 +70,20 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
     
     keysDown = [[NSMutableSet alloc] init];
-    typedText = [[NSMutableString alloc] init];
+    typedText = @"";
+    keyboardQueue = dispatch_queue_create("com.moonlight.keyboard",
+                                          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     keyInputField = [[KeyboardInputField alloc] initWithFrame:CGRectZero];
     [keyInputField setKeyboardType:UIKeyboardTypeDefault];
     [keyInputField setAutocorrectionType:UITextAutocorrectionTypeNo];
     [keyInputField setAutocapitalizationType:UITextAutocapitalizationTypeNone];
     [keyInputField setSpellCheckingType:UITextSpellCheckingTypeNo];
+#if !TARGET_OS_TV
+    // The field keeps what was typed, so stop iOS from rewriting punctuation in it
+    [keyInputField setSmartQuotesType:UITextSmartQuotesTypeNo];
+    [keyInputField setSmartDashesType:UITextSmartDashesTypeNo];
+    [keyInputField setSmartInsertDeleteType:UITextSmartInsertDeleteTypeNo];
+#endif
     [self addSubview:keyInputField];
     
 #if TARGET_OS_TV
@@ -367,25 +384,11 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
                 Log(LOG_D, @"Opening the keyboard");
                 // Prepare the textbox used to capture keyboard events.
                 keyInputField.delegate = self;
-                keyInputField.text = @"0";
 #if !TARGET_OS_TV
-                // Prepare the toolbar above the keyboard for more options
-                UIToolbar *customToolbarView = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
-                
-                UIBarButtonItem *doneBarButton = [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO];
-                UIBarButtonItem *windowsBarButton = [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES];
-                UIBarButtonItem *tabBarButton = [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO];
-                UIBarButtonItem *shiftBarButton = [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES];
-                UIBarButtonItem *escapeBarButton = [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO];
-                UIBarButtonItem *controlBarButton = [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES];
-                UIBarButtonItem *altBarButton = [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES];
-                UIBarButtonItem *deleteBarButton = [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO];
-                UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-                
-                [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
-                keyInputField.inputAccessoryView = [self createKeyboardAccessoryViewWithToolbar:customToolbarView];
-                [self clearTypedTextPreview];
+                // A preview of the typed text and a row of extra keys above the keyboard
+                keyInputField.inputAccessoryView = [self createKeyboardAccessoryView];
 #endif
+                [self resetKeyboardInput];
                 [keyInputField becomeFirstResponder];
                 [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
                 
@@ -399,22 +402,23 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
 }
 
 #if !TARGET_OS_TV
-// A text box showing what's being typed, stacked on top of the keyboard toolbar
-- (UIView *)createKeyboardAccessoryViewWithToolbar:(UIToolbar *)toolbar {
+// A text box showing what's being typed, with a row of extra keys under it. We lay
+// this out ourselves because UIToolbar grows its buttons to the size of the key images.
+- (UIView *)createKeyboardAccessoryView {
     CGFloat width = self.bounds.size.width;
-    CGFloat toolbarHeight = toolbar.frame.size.height;
+    CGFloat height = KEYBOARD_PREVIEW_HEIGHT + KEYBOARD_KEY_HEIGHT + 3 * KEYBOARD_BAR_SPACING;
     // Stay clear of the notch in landscape
     CGFloat sideMargin = MAX(8, MAX(self.window.safeAreaInsets.left, self.window.safeAreaInsets.right));
-
-    UIView *accessoryView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, KEYBOARD_PREVIEW_HEIGHT + toolbarHeight)];
+    
+    UIView *accessoryView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
     accessoryView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    accessoryView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.6];
-
-    UIView *textBox = [[UIView alloc] initWithFrame:CGRectMake(sideMargin, 4, width - 2 * sideMargin, KEYBOARD_PREVIEW_HEIGHT - 8)];
+    accessoryView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.92];
+    
+    UIView *textBox = [[UIView alloc] initWithFrame:CGRectMake(sideMargin, KEYBOARD_BAR_SPACING, width - 2 * sideMargin, KEYBOARD_PREVIEW_HEIGHT)];
     textBox.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    textBox.backgroundColor = [UIColor whiteColor];
+    textBox.backgroundColor = [UIColor colorWithWhite:0.26 alpha:1];
     textBox.layer.cornerRadius = 8;
-
+    
     typedTextLabel = [[UILabel alloc] initWithFrame:CGRectInset(textBox.bounds, 10, 0)];
     typedTextLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     typedTextLabel.font = [UIFont systemFontOfSize:16];
@@ -422,67 +426,68 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
     typedTextLabel.lineBreakMode = NSLineBreakByTruncatingHead;
     [textBox addSubview:typedTextLabel];
     [accessoryView addSubview:textBox];
-
-    toolbar.frame = CGRectMake(0, KEYBOARD_PREVIEW_HEIGHT, width, toolbarHeight);
-    toolbar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [accessoryView addSubview:toolbar];
-
+    
+    UIStackView *keyRow = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO],
+        [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES],
+        [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO],
+        [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO],
+        [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES],
+        [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES],
+        [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES],
+        [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO]
+    ]];
+    keyRow.spacing = 6;
+    keyRow.distribution = UIStackViewDistributionFillEqually;
+    keyRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [accessoryView addSubview:keyRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [keyRow.leadingAnchor constraintEqualToAnchor:accessoryView.leadingAnchor constant:sideMargin],
+        // Keys shrink to fit on narrow screens
+        [keyRow.trailingAnchor constraintLessThanOrEqualToAnchor:accessoryView.trailingAnchor constant:-sideMargin],
+        [keyRow.bottomAnchor constraintEqualToAnchor:accessoryView.bottomAnchor constant:-KEYBOARD_BAR_SPACING],
+        [keyRow.heightAnchor constraintEqualToConstant:KEYBOARD_KEY_HEIGHT]
+    ]];
+    
     return accessoryView;
+}
+
+- (UIButton *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
+    UIImage *image = [UIImage imageNamed:imageName];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    [button setImage:image forState:UIControlStateNormal];
+    button.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    button.backgroundColor = backgroundColor;
+    button.layer.cornerRadius = 8.0;
+    button.imageEdgeInsets = UIEdgeInsetsMake(2, 7, 2, 7);
+    // The key images are much larger than the keys, so the size can't come from them
+    NSLayoutConstraint *widthConstraint = [button.widthAnchor constraintEqualToConstant:KEYBOARD_KEY_WIDTH];
+    widthConstraint.priority = UILayoutPriorityRequired - 1;
+    widthConstraint.active = YES;
+    [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    objc_setAssociatedObject(button, "keyCode", @(keyCode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, "isToggleable", @(isToggleable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, "isOn", @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return button;
 }
 #endif
 
 - (void)refreshTypedTextPreview {
     BOOL isEmpty = typedText.length == 0;
     typedTextLabel.text = isEmpty ? @"Type something..." : [typedText stringByAppendingString:@"|"];
-    typedTextLabel.textColor = isEmpty ? [UIColor grayColor] : [UIColor blackColor];
+    typedTextLabel.textColor = isEmpty ? [UIColor colorWithWhite:0.65 alpha:1] : [UIColor whiteColor];
 }
 
-- (void)clearTypedTextPreview {
-    [typedText setString:@""];
+// Empties the hidden text field, forgetting the text we mirror to the host
+- (void)resetKeyboardInput {
+    typedText = @"";
+    keyInputField.text = KEYBOARD_SENTINEL;
+    
+    // Move the insertion point back to the end of the text box
+    UITextRange *textRange = [keyInputField textRangeFromPosition:keyInputField.endOfDocument toPosition:keyInputField.endOfDocument];
+    [keyInputField setSelectedTextRange:textRange];
+    
     [self refreshTypedTextPreview];
-}
-
-// Mirrors what we send to the host. We can't read the text box on the host,
-// so this only knows about what was typed on this keyboard.
-- (void)updateTypedTextPreview:(NSString *)inputText {
-    // Keys pressed while Ctrl, Alt, or Windows is held are shortcuts, not text
-    if ([keysDown containsObject:@(0xA2)] || [keysDown containsObject:@(0xA4)] || [keysDown containsObject:@(0x5B)]) {
-        return;
-    }
-
-    if (inputText.length == 0) {
-        // Backspace
-        if (typedText.length > 0) {
-            [typedText deleteCharactersInRange:[typedText rangeOfComposedCharacterSequenceAtIndex:typedText.length - 1]];
-        }
-    }
-    else {
-        // Skip the first character which is our sentinel
-        NSString *newText = [inputText substringFromIndex:1];
-        if ([keysDown containsObject:@(0xA0)]) {
-            newText = [newText uppercaseString];
-        }
-        [typedText appendString:newText];
-    }
-
-    [self refreshTypedTextPreview];
-}
-
-- (UIBarButtonItem *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
-    UIImage *image = [UIImage imageNamed:imageName];
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    [button setImage:image forState:UIControlStateNormal];
-    button.frame = CGRectMake(0, 0, 30, 30);
-    button.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    button.imageView.backgroundColor = backgroundColor;
-    button.imageView.layer.cornerRadius = 10.0;
-    button.imageEdgeInsets = UIEdgeInsetsMake(6, 6, 6, 6);
-    [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
-    objc_setAssociatedObject(button, "keyCode", @(keyCode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(button, "isToggleable", @(isToggleable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(button, "isOn", @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIBarButtonItem *barButton = [[UIBarButtonItem alloc] initWithCustomView:button];
-    return barButton;
 }
 
 - (void)toolbarButtonClicked:(UIButton *)sender {
@@ -492,9 +497,9 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
         isOn = !isOn;
         // Update the button's appearance based on its new state
         if (isOn) {
-            sender.imageView.backgroundColor = [UIColor lightGrayColor];
+            sender.backgroundColor = [UIColor lightGrayColor];
         } else {
-            sender.imageView.backgroundColor = [UIColor blackColor];
+            sender.backgroundColor = [UIColor blackColor];
         }
     }
     // Update the new on/off state of the button
@@ -510,22 +515,20 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
         // Send key press event using keyCode parameter, toggle if necessary
         if (isToggleable){
             if (isOn){
-                LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+                [self queueKey:keyCode action:KEY_ACTION_DOWN];
                 [keysDown addObject:@(keyCode)];
             } else {
-                LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+                [self queueKey:keyCode action:KEY_ACTION_UP];
                 [keysDown removeObject:@(keyCode)];
             }
         }
         else {
-            LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
-            LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+            [self queueKeyPress:keyCode];
         }
-
+        
         // Tab and Escape leave the current text box on the host
         if (keyCode == 0x09 || keyCode == 0x1B) {
-            [self clearTypedTextPreview];
+            [self resetKeyboardInput];
         }
     }
 }
@@ -856,61 +859,126 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     // This method is called when the "Return" key is pressed.
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
-    usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
-    [self clearTypedTextPreview];
+    [self queueKeyPress:0x0d];
+    [self resetKeyboardInput];
     return NO;
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
     for (NSNumber* keyCode in keysDown) {
-        LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
+        [self queueKey:[keyCode shortValue] action:KEY_ACTION_UP];
     }
     [keysDown removeAllObjects];
-    [self clearTypedTextPreview];
+    [self resetKeyboardInput];
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
-    NSString* inputText = textField.text;
-    [self updateTypedTextPreview:inputText];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        // If the text became empty, we know the user pressed the backspace key.
-        if ([inputText isEqual:@""]) {
+    NSString* fieldText = textField.text;
+    
+    if (fieldText.length < KEYBOARD_SENTINEL.length &&
+        (fieldText.length == 0 || [KEYBOARD_SENTINEL hasPrefix:fieldText])) {
+        // Backspace ran into the sentinel, either because the field held nothing else
+        // or because the keyboard deleted a whole word at once
+        [self sendText:@"" afterDeleting:MAX((NSUInteger)1, [self characterCountOfText:typedText])];
+        [self resetKeyboardInput];
+        return;
+    }
+    
+    if (![fieldText hasPrefix:KEYBOARD_SENTINEL]) {
+        // The sentinel itself was edited, so we can't tell what changed
+        [self resetKeyboardInput];
+        return;
+    }
+    
+    // Compare the field with what the host already has. Keyboards like Vietnamese Telex
+    // rewrite earlier characters, so a keystroke isn't always a new character at the end.
+    NSString* newText = [[fieldText substringFromIndex:KEYBOARD_SENTINEL.length] precomposedStringWithCanonicalMapping];
+    NSUInteger unchangedLength = [self unchangedLengthFromText:typedText toText:newText];
+    NSUInteger deleteCount = [self characterCountOfText:[typedText substringFromIndex:unchangedLength]];
+    [self sendText:[newText substringFromIndex:unchangedLength] afterDeleting:deleteCount];
+    
+    // Keys pressed while Ctrl, Alt, or Windows is held are shortcuts, not text
+    if ([keysDown containsObject:@(0xA2)] || [keysDown containsObject:@(0xA4)] || [keysDown containsObject:@(0x5B)]) {
+        [self resetKeyboardInput];
+        return;
+    }
+    
+    typedText = newText;
+    [self refreshTypedTextPreview];
+}
+
+// How much of the start of two strings matches, without splitting a character in half
+- (NSUInteger)unchangedLengthFromText:(NSString *)oldText toText:(NSString *)newText {
+    NSUInteger length = 0;
+    NSUInteger limit = MIN(oldText.length, newText.length);
+    while (length < limit && [oldText characterAtIndex:length] == [newText characterAtIndex:length]) {
+        length++;
+    }
+    if (length < oldText.length) {
+        length = [oldText rangeOfComposedCharacterSequenceAtIndex:length].location;
+    }
+    if (length < newText.length) {
+        length = [newText rangeOfComposedCharacterSequenceAtIndex:length].location;
+    }
+    return length;
+}
+
+// The number of backspaces needed to erase some text
+- (NSUInteger)characterCountOfText:(NSString *)text {
+    __block NSUInteger count = 0;
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                             options:NSStringEnumerationByComposedCharacterSequences | NSStringEnumerationSubstringNotRequired
+                          usingBlock:^(NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
+                              count++;
+                          }];
+    return count;
+}
+
+// Everything typed goes through keyboardQueue, so the host receives it in order
+- (void)sendText:(NSString *)text afterDeleting:(NSUInteger)deleteCount {
+    dispatch_async(keyboardQueue, ^{
+        for (NSUInteger i = 0; i < deleteCount; i++) {
             LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
+            usleep(10 * 1000);
             LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
-        } else {
-            // Character 0 will be our known sentinel value
-            
-            // Check if any characters exist which can't be represented in a basic key event
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                if (event.keycode == 0) {
-                    // We found an unknown key, so send the entire string as UTF-8
-                    const char* utf8String = [inputText UTF8String];
-                    
-                    // Skip the first character which is our sentinel
-                    LiSendUtf8TextEvent(utf8String + 1, (int)strlen(utf8String) - 1);
-                    return;
+        }
+        
+        // Check if any characters exist which can't be represented in a basic key event
+        for (NSUInteger i = 0; i < [text length]; i++) {
+            struct KeyEvent event = [KeyboardSupport translateKeyEvent:[text characterAtIndex:i] withModifierFlags:0];
+            if (event.keycode == 0) {
+                // We found an unknown key, so send the entire string as UTF-8. Text travels
+                // on a different channel than keys, so pause to keep them from overtaking.
+                if (deleteCount > 0) {
+                    usleep(30 * 1000);
                 }
-            }
-            
-            // We didn't find any unknown characters, so send them all as basic key events
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                assert(event.keycode != 0);
-                [self sendLowLevelEvent:event];
+                const char* utf8String = [text UTF8String];
+                LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
+                usleep(30 * 1000);
+                return;
             }
         }
+        
+        // We didn't find any unknown characters, so send them all as basic key events
+        for (NSUInteger i = 0; i < [text length]; i++) {
+            struct KeyEvent event = [KeyboardSupport translateKeyEvent:[text characterAtIndex:i] withModifierFlags:0];
+            [self performLowLevelEvent:event];
+        }
     });
-    
-    // Reset text field back to known state
-    textField.text = @"0";
-    
-    // Move the insertion point back to the end of the text box
-    UITextRange *textRange = [textField textRangeFromPosition:textField.endOfDocument toPosition:textField.endOfDocument];
-    [textField setSelectedTextRange:textRange];
+}
+
+- (void)queueKey:(short)keyCode action:(char)action {
+    dispatch_async(keyboardQueue, ^{
+        LiSendKeyboardEvent(keyCode, action, 0);
+    });
+}
+
+- (void)queueKeyPress:(short)keyCode {
+    dispatch_async(keyboardQueue, ^{
+        LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+        usleep(50 * 1000);
+        LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+    });
 }
 
 - (void)specialCharPressed:(UIKeyCommand *)cmd {
@@ -925,20 +993,25 @@ static const CGFloat KEYBOARD_PREVIEW_HEIGHT = 40;
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        // When we want to send a modified key (like uppercase letters) we need to send the
-        // modifier ("shift") seperately from the key itself.
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
-        }
-        // Let the host know these are not (necessarily) normalized to US English scancodes
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        usleep(50 * 1000);
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
-        }
+    dispatch_async(keyboardQueue, ^{
+        [self performLowLevelEvent:event];
     });
+}
+
+// Must be called on keyboardQueue
+- (void)performLowLevelEvent:(struct KeyEvent)event {
+    // When we want to send a modified key (like uppercase letters) we need to send the
+    // modifier ("shift") seperately from the key itself.
+    if (event.modifier != 0) {
+        LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
+    }
+    // Let the host know these are not (necessarily) normalized to US English scancodes
+    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    usleep(50 * 1000);
+    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    if (event.modifier != 0) {
+        LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
+    }
 }
 
 - (BOOL)canBecomeFirstResponder {
