@@ -195,6 +195,9 @@
         // There's nothing to pan until the user zooms in, so leave two finger swipes
         // to the touch handler, which sends them to the host as scrolling
         [_scrollView setScrollEnabled:NO];
+
+        // The touch handler has to hear about a second finger before a pinch can start
+        [_scrollView setDelaysContentTouches:NO];
 #endif
         [_scrollView setShowsHorizontalScrollIndicator:NO];
         [_scrollView setShowsVerticalScrollIndicator:NO];
@@ -221,6 +224,12 @@
 
 #if !TARGET_OS_TV
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
+    // A zoom that ends close to full size goes back to it, so two fingers scroll again
+    if (scale > 1.0f && scale < 1.15f) {
+        [scrollView setZoomScale:1.0f animated:YES];
+        scale = 1.0f;
+    }
+
     // Two fingers pan the picture while zoomed in, and scroll the host otherwise
     [scrollView setScrollEnabled:scale > 1.01f];
 }

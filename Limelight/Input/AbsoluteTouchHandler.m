@@ -33,6 +33,16 @@
 // How far (in points) two fingers must travel together before we start scrolling
 #define SCROLL_ACTIVATION_DISTANCE 8.0f
 
+// Two fingers zoom only once the gap between them has changed this much (in points), and
+// this many times further than they travelled. Raise these if scrolling still zooms.
+#define PINCH_ACTIVATION_DISTANCE 40.0f
+#define PINCH_OVER_TRAVEL 1.5f
+
+// Two fingers are a right click only if both are lifted this soon after the second one
+// landed, and neither has moved further than this (in points)
+#define TWO_FINGER_TAP_MAX_DURATION 0.250
+#define TWO_FINGER_TAP_SLOP 8.0f
+
 // Wheel notches sent when two fingers travel the full height of the stream view.
 // Raise this to scroll faster.
 #define SCROLL_NOTCHES_PER_SCREEN 12
@@ -89,6 +99,19 @@
     CGPoint scrollStartCenter;
     CGPoint lastScrollCenter;
     CGFloat scrollStartSpan;
+
+    // Set when the two fingers turned out to be pinching the picture to zoom it
+    BOOL isZooming;
+    CGPoint zoomAnchor;
+    CGFloat zoomStartScale;
+    CGFloat zoomStartSpan;
+
+    // Set while the two fingers that are down may still turn out to be a tap
+    BOOL canBeTwoFingerTap;
+    UITouch* tapFingers[2];
+    CGPoint tapFingerStarts[2];
+    CGPoint tapLocation;
+    NSTimeInterval tapStartTime;
 
     // Speed of the two fingers, and how fast they were going when the first one lifted
     CGPoint velocitySampleCenter;
@@ -171,7 +194,71 @@
     return activeTouches;
 }
 
+// Only two fingers that arrive before anything else has happened can be a tap: either
+// together, or while the first one's click is still held back and it hasn't wandered off
+- (BOOL)canStartTwoFingerTap:(NSArray<UITouch*>*)fingers {
+    if (isMultiFingerGesture || fingers.count != 2) {
+        return NO;
+    }
+
+    if (leftPressTimer != nil) {
+        return hypot(latestTouchLocation.x - lastTouchDownLocation.x,
+                     latestTouchLocation.y - lastTouchDownLocation.y) <= TWO_FINGER_TAP_SLOP;
+    }
+
+    return fingers[0].phase == UITouchPhaseBegan && fingers[1].phase == UITouchPhaseBegan;
+}
+
+- (void)trackTwoFingerTap:(NSArray<UITouch*>*)fingers time:(NSTimeInterval)time {
+    for (int i = 0; i < 2; i++) {
+        tapFingers[i] = fingers[i];
+        // Window coordinates stay the same size however far the picture is zoomed
+        tapFingerStarts[i] = [fingers[i] locationInView:nil];
+    }
+
+    CGPoint first = [fingers[0] locationInView:view];
+    CGPoint second = [fingers[1] locationInView:view];
+    tapLocation = CGPointMake((first.x + second.x) / 2, (first.y + second.y) / 2);
+    tapStartTime = time;
+    canBeTwoFingerTap = YES;
+}
+
+// Taking too long or moving either finger means this isn't a tap after all
+- (void)checkTwoFingerTap:(UIEvent*)event {
+    if (!canBeTwoFingerTap) {
+        return;
+    }
+
+    if (event.timestamp - tapStartTime > TWO_FINGER_TAP_MAX_DURATION) {
+        canBeTwoFingerTap = NO;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        if ([[event allTouches] containsObject:tapFingers[i]]) {
+            CGPoint location = [tapFingers[i] locationInView:nil];
+            if (hypot(location.x - tapFingerStarts[i].x, location.y - tapFingerStarts[i].y) > TWO_FINGER_TAP_SLOP) {
+                canBeTwoFingerTap = NO;
+            }
+        }
+    }
+}
+
+- (void)sendRightClickAt:(CGPoint)location {
+    [view updateCursorLocation:location isMouse:NO];
+    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
+    [view hostClickedAt:location];
+
+    tapReleaseTimer = [NSTimer scheduledTimerWithTimeInterval:TAP_RELEASE_DELAY
+                                                       target:self
+                                                     selector:@selector(onTapReleaseTimer:)
+                                                     userInfo:nil
+                                                      repeats:NO];
+}
+
 - (void)beginMultiFingerGesture:(UIEvent*)event {
+    NSArray<UITouch*>* fingers = [self activeTouchesForEvent:event];
+    BOOL mayBeTap = [self canStartTwoFingerTap:fingers];
+
     [longPressTimer invalidate];
     longPressTimer = nil;
 
@@ -188,9 +275,18 @@
     [self endMultiFingerGesture];
     isMultiFingerGesture = YES;
 
-    // Three fingers are reserved for the keyboard gesture
-    NSArray<UITouch*>* fingers = [self activeTouchesForEvent:event];
-    if (fingers.count == 2) {
+    if (mayBeTap) {
+        [self trackTwoFingerTap:fingers time:event.timestamp];
+    }
+
+    // Three fingers are reserved for the keyboard gesture. While zoomed in,
+    // two fingers move and zoom the picture, which the scroll view handles.
+    UIScrollView* zoomView = [self zoomView];
+    if (fingers.count == 2 && zoomView.zoomScale <= ZOOMED_IN_SCALE) {
+        // The scroll view starts zooming at the slightest change between the fingers,
+        // so we tell scrolls and pinches apart ourselves
+        zoomView.pinchGestureRecognizer.enabled = NO;
+
         CGPoint first = [fingers[0] locationInView:view];
         CGPoint second = [fingers[1] locationInView:view];
 
@@ -231,9 +327,32 @@
     }
 }
 
+// The view's own coordinates shrink as the picture is zoomed, so measure in the scroll view
+- (void)zoomWithFingers:(NSArray<UITouch*>*)fingers {
+    UIScrollView* zoomView = [self zoomView];
+    CGPoint first = [fingers[0] locationInView:zoomView];
+    CGPoint second = [fingers[1] locationInView:zoomView];
+    CGPoint screenCenter = CGPointMake((first.x + second.x) / 2 - zoomView.contentOffset.x,
+                                       (first.y + second.y) / 2 - zoomView.contentOffset.y);
+    CGFloat scale = zoomStartScale * hypot(first.x - second.x, first.y - second.y) / zoomStartSpan;
+
+    zoomView.zoomScale = MAX(zoomView.minimumZoomScale, MIN(scale, zoomView.maximumZoomScale));
+
+    // Keep the same spot of the picture between the fingers, without going past its edges
+    CGFloat offsetX = zoomAnchor.x * zoomView.zoomScale - screenCenter.x;
+    CGFloat offsetY = zoomAnchor.y * zoomView.zoomScale - screenCenter.y;
+    zoomView.contentOffset = CGPointMake(MAX(0, MIN(offsetX, zoomView.contentSize.width - zoomView.bounds.size.width)),
+                                         MAX(0, MIN(offsetY, zoomView.contentSize.height - zoomView.bounds.size.height)));
+}
+
 - (void)handleTwoFingerMove:(UIEvent*)event {
     NSArray<UITouch*>* fingers = [self activeTouchesForEvent:event];
     if (!canScroll || fingers.count != 2) {
+        return;
+    }
+
+    if (isZooming) {
+        [self zoomWithFingers:fingers];
         return;
     }
 
@@ -243,17 +362,22 @@
     [self sampleVelocityAtCenter:center time:event.timestamp];
 
     if (!isScrolling) {
-        UIScrollView* zoomView = [self zoomView];
-        if (zoomView.zoomScale > ZOOMED_IN_SCALE) {
-            return;
-        }
-
         CGFloat travelX = center.x - scrollStartCenter.x;
         CGFloat travelY = center.y - scrollStartCenter.y;
         CGFloat travel = hypot(travelX, travelY);
-        CGFloat spanChange = fabs(hypot(first.x - second.x, first.y - second.y) - scrollStartSpan);
+        CGFloat span = hypot(first.x - second.x, first.y - second.y);
+        CGFloat spanChange = fabs(span - scrollStartSpan);
 
-        // Fingers moving apart or together more than they travel is a pinch
+        // Whichever of the two we settle on lasts until the fingers are lifted
+        if (spanChange >= PINCH_ACTIVATION_DISTANCE && spanChange > travel * PINCH_OVER_TRAVEL) {
+            isZooming = YES;
+            zoomAnchor = center;
+            zoomStartScale = [self zoomView].zoomScale;
+            zoomStartSpan = MAX(span, 1.0f);
+            return;
+        }
+
+        // Fingers moving apart or together more than they travel may still become a pinch
         if (travel < SCROLL_ACTIVATION_DISTANCE || travel < spanChange) {
             return;
         }
@@ -261,9 +385,6 @@
         isScrolling = YES;
         isVerticalScroll = fabs(travelY) >= fabs(travelX);
         lastScrollCenter = scrollStartCenter;
-
-        // Keep pinch to zoom from taking over partway through the scroll
-        zoomView.pinchGestureRecognizer.enabled = NO;
 
         // The host scrolls whatever is under the cursor
         [view updateCursorLocation:scrollStartCenter isMouse:NO];
@@ -334,13 +455,20 @@
 }
 
 - (void)endMultiFingerGesture {
-    if (isScrolling) {
-        [self zoomView].pinchGestureRecognizer.enabled = YES;
+    UIScrollView* zoomView = [self zoomView];
+    if (isZooming) {
+        // Wrap up the way the scroll view does after a pinch of its own
+        [zoomView.delegate scrollViewDidEndZooming:zoomView withView:view atScale:zoomView.zoomScale];
     }
+    zoomView.pinchGestureRecognizer.enabled = YES;
 
     isMultiFingerGesture = NO;
     canScroll = NO;
     isScrolling = NO;
+    isZooming = NO;
+    canBeTwoFingerTap = NO;
+    tapFingers[0] = nil;
+    tapFingers[1] = nil;
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -350,6 +478,9 @@
 
     if ([[event allTouches] count] > 1) {
         [self beginMultiFingerGesture:event];
+        if (caughtScroll) {
+            canBeTwoFingerTap = NO;
+        }
         return;
     }
 
@@ -398,6 +529,7 @@
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
     if (isMultiFingerGesture) {
+        [self checkTwoFingerTap:event];
         [self handleTwoFingerMove:event];
         return;
     }
@@ -425,6 +557,7 @@
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     [self noteScrollLift:event];
+    [self checkTwoFingerTap:event];
 
     // Only fire this logic if all touches have ended
     if ([[event allTouches] count] == [touches count]) {
@@ -434,12 +567,16 @@
 
         if (isMultiFingerGesture) {
             BOOL flicked = isScrolling && event.timestamp - scrollLiftTime <= MOMENTUM_MAX_LIFT_GAP;
+            BOOL tapped = canBeTwoFingerTap && !isScrolling && !isZooming;
 
             // Buttons were already dealt with when the second finger landed
             [self endMultiFingerGesture];
 
             if (flicked) {
                 [self startMomentumWithVelocity:scrollLiftVelocity vertical:isVerticalScroll];
+            }
+            else if (tapped) {
+                [self sendRightClickAt:tapLocation];
             }
             return;
         }
@@ -465,6 +602,8 @@
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    canBeTwoFingerTap = NO;
+
     // The zoom gestures cancel our touches when they take over. Don't turn that into a click.
     if ([[event allTouches] count] == [touches count]) {
         [longPressTimer invalidate];
