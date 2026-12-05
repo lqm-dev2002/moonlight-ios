@@ -8,6 +8,7 @@
 
 #import "AbsoluteTouchHandler.h"
 
+#import <QuartzCore/QuartzCore.h>
 #include <Limelight.h>
 
 // How long the fingers must be stationary to start a right click
@@ -42,6 +43,31 @@
 // Above this zoom scale, two fingers pan the zoomed picture instead of scrolling
 #define ZOOMED_IN_SCALE 1.01f
 
+// How much of its speed a flicked scroll keeps each millisecond (the rate UIScrollView uses).
+// Raise this toward 1 to coast further.
+#define MOMENTUM_DECAY_PER_MS 0.998f
+
+// Finger speeds in points per second: the slowest flick that coasts, the fastest
+// we coast at, and where coasting comes to an end
+#define MOMENTUM_MIN_START_SPEED 150.0f
+#define MOMENTUM_MAX_SPEED 6000.0f
+#define MOMENTUM_STOP_SPEED 30.0f
+
+// A touch that lands while coasting faster than this only stops the scroll, without clicking
+#define MOMENTUM_CATCH_SPEED 100.0f
+
+// Fingers that rest this long before lifting don't leave the scroll coasting
+#define MOMENTUM_MAX_REST 0.100
+
+// How long the second finger may stay down after the first one lifts
+#define MOMENTUM_MAX_LIFT_GAP 0.150
+
+// Longest step a single frame may advance the coasting scroll, in case frames stall
+#define MOMENTUM_MAX_FRAME_TIME 0.050
+
+// Weight of the newest sample when estimating finger speed
+#define VELOCITY_SMOOTHING 0.75f
+
 @implementation AbsoluteTouchHandler {
     StreamView* view;
 
@@ -54,7 +80,8 @@
     UITouch* lastTouchUp;
     CGPoint lastTouchUpLocation;
 
-    // Set from the moment a second finger lands until every finger is lifted
+    // Set from the moment a second finger lands until every finger is lifted.
+    // A touch that stops a coasting scroll sets it too, so that it never clicks.
     BOOL isMultiFingerGesture;
     BOOL canScroll;
     BOOL isScrolling;
@@ -62,6 +89,20 @@
     CGPoint scrollStartCenter;
     CGPoint lastScrollCenter;
     CGFloat scrollStartSpan;
+
+    // Speed of the two fingers, and how fast they were going when the first one lifted
+    CGPoint velocitySampleCenter;
+    NSTimeInterval velocitySampleTime;
+    CGPoint fingerVelocity;
+    NSTimeInterval scrollLiftTime;
+    CGFloat scrollLiftVelocity;
+
+    // Non-nil while a flicked scroll is coasting
+    CADisplayLink* momentumLink;
+    CFTimeInterval momentumFrameTime;
+    CGFloat momentumVelocity;
+    CGFloat momentumUnits;
+    BOOL isMomentumVertical;
 }
 
 - (id)initWithView:(StreamView*)view {
@@ -157,6 +198,37 @@
         canScroll = YES;
         scrollStartCenter = CGPointMake((first.x + second.x) / 2, (first.y + second.y) / 2);
         scrollStartSpan = hypot(first.x - second.x, first.y - second.y);
+
+        velocitySampleCenter = scrollStartCenter;
+        velocitySampleTime = event.timestamp;
+        fingerVelocity = CGPointZero;
+        scrollLiftTime = 0;
+    }
+}
+
+- (void)sampleVelocityAtCenter:(CGPoint)center time:(NSTimeInterval)time {
+    NSTimeInterval elapsed = time - velocitySampleTime;
+    if (elapsed <= 0) {
+        return;
+    }
+
+    fingerVelocity.x += ((center.x - velocitySampleCenter.x) / elapsed - fingerVelocity.x) * VELOCITY_SMOOTHING;
+    fingerVelocity.y += ((center.y - velocitySampleCenter.y) / elapsed - fingerVelocity.y) * VELOCITY_SMOOTHING;
+    velocitySampleCenter = center;
+    velocitySampleTime = time;
+}
+
+- (CGFloat)scrollUnitsPerPoint {
+    return (CGFloat)(SCROLL_UNITS_PER_NOTCH * SCROLL_NOTCHES_PER_SCREEN) / view.bounds.size.height;
+}
+
+- (void)sendScroll:(short)amount vertical:(BOOL)vertical {
+    if (vertical) {
+        LiSendHighResScrollEvent(amount);
+    }
+    else {
+        // Direction is reversed from vertical scrolling
+        LiSendHighResHScrollEvent(-amount);
     }
 }
 
@@ -169,6 +241,7 @@
     CGPoint first = [fingers[0] locationInView:view];
     CGPoint second = [fingers[1] locationInView:view];
     CGPoint center = CGPointMake((first.x + second.x) / 2, (first.y + second.y) / 2);
+    [self sampleVelocityAtCenter:center time:event.timestamp];
 
     if (!isScrolling) {
         UIScrollView* zoomView = [self zoomView];
@@ -197,23 +270,67 @@
         [view updateCursorLocation:scrollStartCenter isMouse:NO];
     }
 
-    CGFloat unitsPerPoint = (CGFloat)(SCROLL_UNITS_PER_NOTCH * SCROLL_NOTCHES_PER_SCREEN) / view.bounds.size.height;
-
     // The content follows the fingers, like scrolling on the device itself
-    if (isVerticalScroll) {
-        short amount = (center.y - lastScrollCenter.y) * unitsPerPoint;
-        if (amount != 0) {
-            LiSendHighResScrollEvent(amount);
-            lastScrollCenter = center;
-        }
+    CGFloat travelled = isVerticalScroll ? center.y - lastScrollCenter.y : center.x - lastScrollCenter.x;
+    short amount = travelled * [self scrollUnitsPerPoint];
+    if (amount != 0) {
+        [self sendScroll:amount vertical:isVerticalScroll];
+        lastScrollCenter = center;
     }
-    else {
-        short amount = (center.x - lastScrollCenter.x) * unitsPerPoint;
-        if (amount != 0) {
-            // Direction is reversed from vertical scrolling
-            LiSendHighResHScrollEvent(-amount);
-            lastScrollCenter = center;
-        }
+}
+
+// The first finger to lift settles how fast the scroll was going
+- (void)noteScrollLift:(UIEvent*)event {
+    if (!isScrolling || scrollLiftTime != 0) {
+        return;
+    }
+
+    scrollLiftTime = event.timestamp;
+    scrollLiftVelocity = isVerticalScroll ? fingerVelocity.y : fingerVelocity.x;
+    if (event.timestamp - velocitySampleTime > MOMENTUM_MAX_REST) {
+        scrollLiftVelocity = 0;
+    }
+}
+
+- (void)startMomentumWithVelocity:(CGFloat)velocity vertical:(BOOL)vertical {
+    if (fabs(velocity) < MOMENTUM_MIN_START_SPEED) {
+        return;
+    }
+
+    momentumVelocity = MAX(-MOMENTUM_MAX_SPEED, MIN(velocity, MOMENTUM_MAX_SPEED));
+    momentumUnits = 0;
+    isMomentumVertical = vertical;
+    momentumFrameTime = CACurrentMediaTime();
+
+    momentumLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onMomentumFrame:)];
+    // Keep running while UIKit is busy tracking touches elsewhere
+    [momentumLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopMomentum {
+    [momentumLink invalidate];
+    momentumLink = nil;
+}
+
+- (void)onMomentumFrame:(CADisplayLink*)link {
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval elapsed = MIN(now - momentumFrameTime, MOMENTUM_MAX_FRAME_TIME);
+    momentumFrameTime = now;
+
+    momentumVelocity *= pow(MOMENTUM_DECAY_PER_MS, elapsed * 1000);
+
+    // The view leaves the window when the stream is closed
+    if (view.window == nil || fabs(momentumVelocity) < MOMENTUM_STOP_SPEED) {
+        [self stopMomentum];
+        return;
+    }
+
+    // Carry fractions over to the next frame, so the slow tail stays smooth
+    momentumUnits += momentumVelocity * elapsed * [self scrollUnitsPerPoint];
+    short amount = momentumUnits;
+    if (amount != 0) {
+        [self sendScroll:amount vertical:isMomentumVertical];
+        momentumUnits -= amount;
     }
 }
 
@@ -228,6 +345,10 @@
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    // Any new touch stops a coasting scroll
+    BOOL caughtScroll = momentumLink != nil && fabs(momentumVelocity) > MOMENTUM_CATCH_SPEED;
+    [self stopMomentum];
+
     if ([[event allTouches] count] > 1) {
         [self beginMultiFingerGesture:event];
         return;
@@ -238,6 +359,13 @@
     // Finish the previous tap before moving the cursor for this one
     if (tapReleaseTimer != nil) {
         [self releaseButtons];
+    }
+
+    if (caughtScroll) {
+        // Like on the device itself, this touch only stops the scroll.
+        // A second finger can still join it to scroll again.
+        isMultiFingerGesture = YES;
+        return;
     }
 
     UITouch* touch = [touches anyObject];
@@ -297,6 +425,8 @@
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self noteScrollLift:event];
+
     // Only fire this logic if all touches have ended
     if ([[event allTouches] count] == [touches count]) {
         // Cancel the long press timer
@@ -304,8 +434,14 @@
         longPressTimer = nil;
 
         if (isMultiFingerGesture) {
+            BOOL flicked = isScrolling && event.timestamp - scrollLiftTime <= MOMENTUM_MAX_LIFT_GAP;
+
             // Buttons were already dealt with when the second finger landed
             [self endMultiFingerGesture];
+
+            if (flicked) {
+                [self startMomentumWithVelocity:scrollLiftVelocity vertical:isVerticalScroll];
+            }
             return;
         }
 
