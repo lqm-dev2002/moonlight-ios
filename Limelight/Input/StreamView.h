@@ -31,7 +31,7 @@
 - (OnScreenControlsLevel) getCurrentOscState;
 
 #if !TARGET_OS_TV
-- (void)showClipboardShortcuts;
+- (void)showStreamShortcuts;
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
 - (void) hostClickedAt:(CGPoint)location;
 #endif

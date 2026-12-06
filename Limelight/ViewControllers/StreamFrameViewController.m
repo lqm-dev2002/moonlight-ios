@@ -401,7 +401,7 @@
         
         [self->_streamView showOnScreenControls];
 #if !TARGET_OS_TV
-        [self->_streamView showClipboardShortcuts];
+        [self->_streamView showStreamShortcuts];
 #endif
         
         [self->_controllerSupport connectionEstablished];

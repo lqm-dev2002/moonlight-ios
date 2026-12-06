@@ -45,6 +45,7 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
 #if !TARGET_OS_TV
     UIButton *copyShortcutButton;
     UIButton *pasteShortcutButton;
+    UIButton *screenshotShortcutButton;
 
     // Where the last click on the host landed, in our coordinates
     CGPoint lastClickLocation;
@@ -270,19 +271,23 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
 
 #if !TARGET_OS_TV
 
-- (void)showClipboardShortcuts {
+- (void)showStreamShortcuts {
     if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad || copyShortcutButton != nil) {
         return;
     }
 
-    copyShortcutButton = [self clipboardShortcutButtonWithTitle:@"Ctrl+C" key:'c'];
-    pasteShortcutButton = [self clipboardShortcutButtonWithTitle:@"Ctrl+V" key:'v'];
+    copyShortcutButton = [self shortcutButtonWithTitle:@"Ctrl+C" action:@selector(clipboardShortcutPressed:)];
+    copyShortcutButton.tag = 'c';
+    pasteShortcutButton = [self shortcutButtonWithTitle:@"Ctrl+V" action:@selector(clipboardShortcutPressed:)];
+    pasteShortcutButton.tag = 'v';
+    screenshotShortcutButton = [self shortcutButtonWithTitle:@"Win+Shift+S" action:@selector(screenshotShortcutPressed)];
     [self addSubview:copyShortcutButton];
     [self addSubview:pasteShortcutButton];
+    [self addSubview:screenshotShortcutButton];
     [self setNeedsLayout];
 }
 
-- (UIButton *)clipboardShortcutButtonWithTitle:(NSString *)title key:(unichar)key {
+- (UIButton *)shortcutButtonWithTitle:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
     button.tintColor = UIColor.whiteColor;
@@ -290,8 +295,7 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     button.layer.cornerRadius = 8;
     button.hidden = YES;
-    button.tag = key;
-    [button addTarget:self action:@selector(clipboardShortcutPressed:) forControlEvents:UIControlEventTouchUpInside];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return button;
 }
 
@@ -303,6 +307,7 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     }
 
     const CGFloat buttonWidth = 72;
+    const CGFloat screenshotButtonWidth = 116;
     const CGFloat spacing = 8;
     const CGFloat trailingMargin = 12;
     const CGFloat videoMargin = 2;
@@ -312,19 +317,23 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     CGFloat bandBottom = MIN(videoTop - videoMargin, CGRectGetMaxY(safeBounds));
     CGFloat bandHeight = bandBottom - bandTop;
     BOOL isZoomed = [self.superview isKindOfClass:UIScrollView.class] && ((UIScrollView *)self.superview).zoomScale > 1;
-    BOOL hidden = bandHeight < 26 || CGRectGetWidth(safeBounds) < 2 * buttonWidth + spacing + trailingMargin ||
+    CGFloat rowWidth = 2 * buttonWidth + screenshotButtonWidth + 2 * spacing;
+    BOOL hidden = bandHeight < 26 || CGRectGetWidth(safeBounds) < rowWidth + trailingMargin ||
                   isZoomed || keyInputField.isFirstResponder;
     copyShortcutButton.hidden = hidden;
     pasteShortcutButton.hidden = hidden;
+    screenshotShortcutButton.hidden = hidden;
     if (hidden) {
         return;
     }
 
     CGFloat buttonHeight = MIN(44, bandHeight);
     CGFloat buttonY = bandTop + (bandHeight - buttonHeight) / 2;
-    CGFloat pasteX = CGRectGetMaxX(safeBounds) - trailingMargin - buttonWidth;
+    CGFloat screenshotX = CGRectGetMaxX(safeBounds) - trailingMargin - screenshotButtonWidth;
+    CGFloat pasteX = screenshotX - spacing - buttonWidth;
     copyShortcutButton.frame = CGRectMake(pasteX - spacing - buttonWidth, buttonY, buttonWidth, buttonHeight);
     pasteShortcutButton.frame = CGRectMake(pasteX, buttonY, buttonWidth, buttonHeight);
+    screenshotShortcutButton.frame = CGRectMake(screenshotX, buttonY, screenshotButtonWidth, buttonHeight);
 }
 
 - (void)safeAreaInsetsDidChange {
@@ -339,6 +348,22 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     if (key == 'v') {
         [self resetKeyboardInput];
     }
+}
+
+- (void)screenshotShortcutPressed {
+    const short windowsKey = 0x5B;
+    const short leftShiftKey = 0xA0;
+    const short sKey = 0x53;
+    dispatch_async(keyboardQueue, ^{
+        // GeForce Experience drops keyboard events carrying MODIFIER_META. Send Win as its own key.
+        LiSendKeyboardEvent(windowsKey, KEY_ACTION_DOWN, 0);
+        LiSendKeyboardEvent(leftShiftKey, KEY_ACTION_DOWN, MODIFIER_SHIFT);
+        LiSendKeyboardEvent2(sKey, KEY_ACTION_DOWN, MODIFIER_SHIFT, SS_KBE_FLAG_NON_NORMALIZED);
+        usleep(50 * 1000);
+        LiSendKeyboardEvent2(sKey, KEY_ACTION_UP, MODIFIER_SHIFT, SS_KBE_FLAG_NON_NORMALIZED);
+        LiSendKeyboardEvent(leftShiftKey, KEY_ACTION_UP, 0);
+        LiSendKeyboardEvent(windowsKey, KEY_ACTION_UP, 0);
+    });
 }
 
 - (uint16_t)getRotationFromAzimuthAngle:(float)azimuthAngle {
