@@ -223,6 +223,10 @@
 }
 
 #if !TARGET_OS_TV
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    [_streamView setNeedsLayout];
+}
+
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
     // A zoom that ends close to full size goes back to it, so two fingers scroll again
     if (scale > 1.0f && scale < 1.15f) {
@@ -396,6 +400,9 @@
         self->_tipLabel.hidden = YES;
         
         [self->_streamView showOnScreenControls];
+#if !TARGET_OS_TV
+        [self->_streamView showClipboardShortcuts];
+#endif
         
         [self->_controllerSupport connectionEstablished];
         

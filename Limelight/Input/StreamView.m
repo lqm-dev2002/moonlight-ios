@@ -43,6 +43,9 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     BOOL isTouchscreenMode;
 
 #if !TARGET_OS_TV
+    UIButton *copyShortcutButton;
+    UIButton *pasteShortcutButton;
+
     // Where the last click on the host landed, in our coordinates
     CGPoint lastClickLocation;
     BOOL hasClickLocation;
@@ -267,6 +270,77 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
 
 #if !TARGET_OS_TV
 
+- (void)showClipboardShortcuts {
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad || copyShortcutButton != nil) {
+        return;
+    }
+
+    copyShortcutButton = [self clipboardShortcutButtonWithTitle:@"Ctrl+C" key:'c'];
+    pasteShortcutButton = [self clipboardShortcutButtonWithTitle:@"Ctrl+V" key:'v'];
+    [self addSubview:copyShortcutButton];
+    [self addSubview:pasteShortcutButton];
+    [self setNeedsLayout];
+}
+
+- (UIButton *)clipboardShortcutButtonWithTitle:(NSString *)title key:(unichar)key {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.tintColor = UIColor.whiteColor;
+    button.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+    button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    button.layer.cornerRadius = 8;
+    button.hidden = YES;
+    button.tag = key;
+    [button addTarget:self action:@selector(clipboardShortcutPressed:) forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+
+    if (copyShortcutButton == nil) {
+        return;
+    }
+
+    const CGFloat buttonWidth = 72;
+    const CGFloat spacing = 8;
+    const CGFloat trailingMargin = 12;
+    const CGFloat videoMargin = 2;
+    CGRect safeBounds = UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
+    CGFloat videoTop = CGRectGetMidY(self.bounds) - [self getVideoAreaSize].height / 2;
+    CGFloat bandTop = CGRectGetMinY(safeBounds);
+    CGFloat bandBottom = MIN(videoTop - videoMargin, CGRectGetMaxY(safeBounds));
+    CGFloat bandHeight = bandBottom - bandTop;
+    BOOL isZoomed = [self.superview isKindOfClass:UIScrollView.class] && ((UIScrollView *)self.superview).zoomScale > 1;
+    BOOL hidden = bandHeight < 26 || CGRectGetWidth(safeBounds) < 2 * buttonWidth + spacing + trailingMargin ||
+                  isZoomed || keyInputField.isFirstResponder;
+    copyShortcutButton.hidden = hidden;
+    pasteShortcutButton.hidden = hidden;
+    if (hidden) {
+        return;
+    }
+
+    CGFloat buttonHeight = MIN(44, bandHeight);
+    CGFloat buttonY = bandTop + (bandHeight - buttonHeight) / 2;
+    CGFloat pasteX = CGRectGetMaxX(safeBounds) - trailingMargin - buttonWidth;
+    copyShortcutButton.frame = CGRectMake(pasteX - spacing - buttonWidth, buttonY, buttonWidth, buttonHeight);
+    pasteShortcutButton.frame = CGRectMake(pasteX, buttonY, buttonWidth, buttonHeight);
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self setNeedsLayout];
+}
+
+- (void)clipboardShortcutPressed:(UIButton *)sender {
+    unichar key = (unichar)sender.tag;
+    struct KeyEvent event = [KeyboardSupport translateKeyEvent:key withModifierFlags:UIKeyModifierControl];
+    [self sendLowLevelEvent:event];
+    if (key == 'v') {
+        [self resetKeyboardInput];
+    }
+}
+
 - (uint16_t)getRotationFromAzimuthAngle:(float)azimuthAngle {
     // iOS reports azimuth of 0 when the stylus is pointing west, but Moonlight expects
     // rotation of 0 to mean the stylus is pointing north. Rotate the azimuth angle
@@ -426,6 +500,7 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
                 
                 // Undo causes issues for our state management, so turn it off
                 [keyInputField.undoManager disableUndoRegistration];
+                [self setNeedsLayout];
                 
                 isInputingText = true;
             }
@@ -980,6 +1055,7 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
         [self queueKey:[keyCode shortValue] action:KEY_ACTION_UP];
     }
     [keysDown removeAllObjects];
+    [self setNeedsLayout];
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
