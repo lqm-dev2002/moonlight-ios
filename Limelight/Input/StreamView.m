@@ -28,6 +28,10 @@ static const CGFloat KEYBOARD_KEY_HEIGHT = 34;
 static const CGFloat KEYBOARD_BAR_SPACING = 5;
 // How far above the keyboard we put the spot that was clicked, to keep its whole text box in sight
 static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
+// Shortest time a key from the shortcut buttons stays down on the host
+static const NSTimeInterval SHORTCUT_MIN_KEY_HOLD = 0.05;
+// Sunshine starts repeating a key held this long (its default key_repeat_delay)
+static const NSTimeInterval HOST_KEY_REPEAT_DELAY = 0.5;
 #endif
 
 @implementation StreamView {
@@ -43,9 +47,9 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     BOOL isTouchscreenMode;
 
 #if !TARGET_OS_TV
-    UIButton *copyShortcutButton;
-    UIButton *pasteShortcutButton;
-    UIButton *screenshotShortcutButton;
+    // Shortcut keys in the black band above the picture, left to right
+    NSArray<UIButton *> *shortcutButtons;
+    NSTimeInterval heldKeyStart;
 
     // Where the last click on the host landed, in our coordinates
     CGPoint lastClickLocation;
@@ -272,22 +276,26 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
 #if !TARGET_OS_TV
 
 - (void)showStreamShortcuts {
-    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad || copyShortcutButton != nil) {
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad || shortcutButtons != nil) {
         return;
     }
 
-    copyShortcutButton = [self shortcutButtonWithTitle:@"Ctrl+C" action:@selector(clipboardShortcutPressed:)];
-    copyShortcutButton.tag = 'c';
-    pasteShortcutButton = [self shortcutButtonWithTitle:@"Ctrl+V" action:@selector(clipboardShortcutPressed:)];
-    pasteShortcutButton.tag = 'v';
-    screenshotShortcutButton = [self shortcutButtonWithTitle:@"Win+Shift+S" action:@selector(screenshotShortcutPressed)];
-    [self addSubview:copyShortcutButton];
-    [self addSubview:pasteShortcutButton];
-    [self addSubview:screenshotShortcutButton];
+    shortcutButtons = @[
+        [self shortcutButtonWithTitle:@"Ctrl+C" tag:'c' action:@selector(clipboardShortcutPressed:)],
+        [self shortcutButtonWithTitle:@"Ctrl+V" tag:'v' action:@selector(clipboardShortcutPressed:)],
+        [self shortcutButtonWithTitle:@"Win+Shift+S" tag:0 action:@selector(screenshotShortcutPressed)],
+        [self heldKeyButtonWithTitle:@"Backspace" keyCode:0x08],
+        [self heldKeyButtonWithTitle:@"Delete" keyCode:0x2E],
+        // Enter only fires on release, so holding it can't send a chat message over and over
+        [self shortcutButtonWithTitle:@"Enter" tag:0x0D action:@selector(enterShortcutPressed)]
+    ];
+    for (UIButton *button in shortcutButtons) {
+        [self addSubview:button];
+    }
     [self setNeedsLayout];
 }
 
-- (UIButton *)shortcutButtonWithTitle:(NSString *)title action:(SEL)action {
+- (UIButton *)shortcutButtonWithTitle:(NSString *)title tag:(NSInteger)tag action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
     button.tintColor = UIColor.whiteColor;
@@ -295,45 +303,70 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
     button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     button.layer.cornerRadius = 8;
     button.hidden = YES;
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.tag = tag;
+    if (action != nil) {
+        [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    }
+    return button;
+}
+
+// A key that stays down on the host for as long as the button is held,
+// so the host repeats it like a real keyboard would
+- (UIButton *)heldKeyButtonWithTitle:(NSString *)title keyCode:(short)keyCode {
+    UIButton *button = [self shortcutButtonWithTitle:title tag:keyCode action:nil];
+    [button addTarget:self action:@selector(heldKeyPressed:) forControlEvents:UIControlEventTouchDown];
+    [button addTarget:self action:@selector(heldKeyReleased:)
+     forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     return button;
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
 
-    if (copyShortcutButton == nil) {
+    if (shortcutButtons == nil) {
         return;
     }
 
-    const CGFloat buttonWidth = 72;
-    const CGFloat screenshotButtonWidth = 116;
     const CGFloat spacing = 8;
     const CGFloat trailingMargin = 12;
     const CGFloat videoMargin = 2;
+    const CGFloat titlePadding = 28;
+    const CGFloat minButtonWidth = 64;
     CGRect safeBounds = UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
     CGFloat videoTop = CGRectGetMidY(self.bounds) - [self getVideoAreaSize].height / 2;
     CGFloat bandTop = CGRectGetMinY(safeBounds);
     CGFloat bandBottom = MIN(videoTop - videoMargin, CGRectGetMaxY(safeBounds));
     CGFloat bandHeight = bandBottom - bandTop;
     BOOL isZoomed = [self.superview isKindOfClass:UIScrollView.class] && ((UIScrollView *)self.superview).zoomScale > 1;
-    CGFloat rowWidth = 2 * buttonWidth + screenshotButtonWidth + 2 * spacing;
+
+    // Each button is as wide as its title needs
+    NSMutableArray<NSNumber *> *buttonWidths = [NSMutableArray arrayWithCapacity:shortcutButtons.count];
+    CGFloat rowWidth = spacing * (shortcutButtons.count - 1);
+    for (UIButton *button in shortcutButtons) {
+        CGFloat titleWidth = [[button titleForState:UIControlStateNormal] sizeWithAttributes:@{NSFontAttributeName: button.titleLabel.font}].width;
+        CGFloat buttonWidth = MAX(minButtonWidth, ceil(titleWidth) + titlePadding);
+        [buttonWidths addObject:@(buttonWidth)];
+        rowWidth += buttonWidth;
+    }
+
     BOOL hidden = bandHeight < 26 || CGRectGetWidth(safeBounds) < rowWidth + trailingMargin ||
                   isZoomed || keyInputField.isFirstResponder;
-    copyShortcutButton.hidden = hidden;
-    pasteShortcutButton.hidden = hidden;
-    screenshotShortcutButton.hidden = hidden;
+    for (UIButton *button in shortcutButtons) {
+        button.hidden = hidden;
+    }
     if (hidden) {
         return;
     }
 
+    // The row ends at the top right corner
     CGFloat buttonHeight = MIN(44, bandHeight);
     CGFloat buttonY = bandTop + (bandHeight - buttonHeight) / 2;
-    CGFloat screenshotX = CGRectGetMaxX(safeBounds) - trailingMargin - screenshotButtonWidth;
-    CGFloat pasteX = screenshotX - spacing - buttonWidth;
-    copyShortcutButton.frame = CGRectMake(pasteX - spacing - buttonWidth, buttonY, buttonWidth, buttonHeight);
-    pasteShortcutButton.frame = CGRectMake(pasteX, buttonY, buttonWidth, buttonHeight);
-    screenshotShortcutButton.frame = CGRectMake(screenshotX, buttonY, screenshotButtonWidth, buttonHeight);
+    CGFloat buttonX = CGRectGetMaxX(safeBounds) - trailingMargin - rowWidth;
+    for (NSUInteger i = 0; i < shortcutButtons.count; i++) {
+        CGFloat buttonWidth = buttonWidths[i].doubleValue;
+        shortcutButtons[i].frame = CGRectMake(buttonX, buttonY, buttonWidth, buttonHeight);
+        buttonX += buttonWidth + spacing;
+    }
 }
 
 - (void)safeAreaInsetsDidChange {
@@ -364,6 +397,43 @@ static const CGFloat KEYBOARD_FOCUS_MARGIN = 48;
         LiSendKeyboardEvent(leftShiftKey, KEY_ACTION_UP, 0);
         LiSendKeyboardEvent(windowsKey, KEY_ACTION_UP, 0);
     });
+}
+
+- (void)enterShortcutPressed {
+    [self queueKeyPress:0x0D];
+
+    // Enter usually sends or leaves what was being typed
+    [self resetKeyboardInput];
+}
+
+- (void)heldKeyPressed:(UIButton *)sender {
+    heldKeyStart = [NSProcessInfo processInfo].systemUptime;
+    [self queueKey:(short)sender.tag action:KEY_ACTION_DOWN];
+}
+
+- (void)heldKeyReleased:(UIButton *)sender {
+    NSTimeInterval heldFor = [NSProcessInfo processInfo].systemUptime - heldKeyStart;
+    short keyCode = (short)sender.tag;
+    dispatch_async(keyboardQueue, ^{
+        // Hold even a quick tap down long enough for games that look for the key once a frame
+        if (heldFor < SHORTCUT_MIN_KEY_HOLD) {
+            usleep((useconds_t)((SHORTCUT_MIN_KEY_HOLD - heldFor) * 1000 * 1000));
+        }
+        LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+    });
+
+    // A short Backspace removed one character from what we've typed so far. After a
+    // longer one the host has repeated it, so we can't tell what is left.
+    if (keyCode == 0x08 && heldFor < HOST_KEY_REPEAT_DELAY) {
+        if (typedText.length > 0) {
+            NSRange lastCharacter = [typedText rangeOfComposedCharacterSequenceAtIndex:typedText.length - 1];
+            typedText = [typedText substringToIndex:lastCharacter.location];
+            [self showTypedText];
+        }
+    }
+    else {
+        [self resetKeyboardInput];
+    }
 }
 
 - (uint16_t)getRotationFromAzimuthAngle:(float)azimuthAngle {
